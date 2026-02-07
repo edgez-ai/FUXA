@@ -18,6 +18,7 @@ var GpioClient = require('./gpio');
 var WebCamClient = require('./webcam');
 var MELSECclient = require('./melsec');
 var REDISclient = require('./redis');
+var LWM2Mclient = require('./lwm2m');
 
 const path = require('path');
 const utils = require('../utils');
@@ -119,6 +120,11 @@ function Device(data, runtime) {
             return null;
         }
         comm = REDISclient.create(data, logger, events, manager, runtime);
+    } else if (data.type === DeviceEnum.LWM2M) {
+        if (!LWM2Mclient) {
+            return null;
+        }
+        comm = LWM2Mclient.create(data, logger, events, runtime);
     }
     // else if (data.type === DeviceEnum.Template) {
     //     if (!TEMPLATEclient) {
@@ -544,6 +550,8 @@ function loadPlugin(type, module) {
         MELSECclient = require(module);
     } else if (type === DeviceEnum.REDIS) {
         REDISclient = require(module);
+    } else if (type === DeviceEnum.LWM2M) {
+        LWM2Mclient = require(module);
     }
 }
 
@@ -586,6 +594,7 @@ var DeviceEnum = {
     WebCam: 'WebCam',
     MELSEC: 'MELSEC',
     REDIS: 'REDIS',
+    LWM2M: 'LWM2M',
     // Template: 'template'
 }
 
