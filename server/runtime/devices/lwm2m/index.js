@@ -1,99 +1,152 @@
 /**
- * 'lwm2m': LwM2M client driver communicating with wakaama REST API server.
+ * 'lwm2m': LwM2M device driver for FUXA.
  *
- * Mirrors the Python edge-device-sdk drivers (flow_meter, sht3x, etc.)
- * by wrapping the wakaama REST API in the FUXA device driver interface.
+ * Drives physical sensors (ENS210, SHT3x, FlowMeter, …) connected to an
+ * edge device whose I2C / UART / RS485 interfaces are exposed as LwM2M
+ * objects via the wakaama server REST API.
  *
- * Device property:
- *   address    – base URL of the wakaama REST API  (e.g. http://192.168.10.177:8080)
- *   endpoint   – LwM2M client endpoint name        (e.g. B43A45A45A08)
+ * Architecture (mirrors the Python edge-device-sdk):
  *
- * Tag address convention: "/{objectId}/{instanceId}/{resourceId}"
- *   e.g. "/3303/0/5700"  (Temperature sensor, instance 0, resource "Sensor Value")
+ *   ┌────────────────────────────────────────────┐
+ *   │  FUXA LwM2M Device Driver  (this file)     │
+ *   │  ┌──────────────────────────────────────┐   │
+ *   │  │  Sensor Driver  (drivers.js)         │   │
+ *   │  │  ┌──────────────────────────────┐    │   │
+ *   │  │  │  Session  (sessions.js)      │    │   │
+ *   │  │  │  ┌──────────────────────┐    │    │   │
+ *   │  │  │  │  REST client         │    │    │   │
+ *   │  │  │  │  (lwm2m-rest-client) │    │    │   │
+ *   │  │  │  └──────────────────────┘    │    │   │
+ *   │  │  └──────────────────────────────┘    │   │
+ *   │  └──────────────────────────────────────┘   │
+ *   └────────────────────────────────────────────┘
+ *                        │
+ *                        ▼
+ *            wakaama REST API (HTTP)
+ *                        │
+ *                        ▼
+ *              Edge device (CoAP/LwM2M)
+ *
+ * Device property (configured in FUXA UI):
+ *   address     – wakaama REST API base URL    (e.g. http://192.168.10.177:8080)
+ *   endpoint    – LwM2M client endpoint name   (e.g. B43A45A45A08)
+ *   interface   – "i2c" | "rs485" | "uart"
+ *   driver      – "ens210" | "sht3x" | "flow_meter" | "raw"
+ *   instance    – LwM2M object instance (default 0)
+ *
+ *   Interface-specific:
+ *     I2C   → i2cAddress  (e.g. 0x43)
+ *     RS485 → baudrate, txPin, rxPin, modbusUnitId
+ *     UART  → baudrate, txPin, rxPin
+ *
+ *   Driver-specific (optional overrides):
+ *     flow_meter → flowScale, volumeScale, registerAddress, registerCount, timeoutMs
+ *     sht3x      → repeatability ("high"/"med"/"low")
+ *     ens210     → delayMs
+ *
+ * Tag address convention:
+ *   For sensor drivers the address is the reading key, e.g.
+ *     "temperature_c", "humidity_rh", "flow_rate", "total_volume"
+ *   For "raw" driver the address is a LwM2M resource path, e.g.
+ *     "/3303/0/5700"
  */
 'use strict';
-const axios = require('axios');
-const EventSource = require('eventsource');
-const utils = require('../../utils');
-const deviceUtils = require('../device-utils');
+var axios = require('axios');
+var utils = require('../../utils');
+var deviceUtils = require('../device-utils');
+
+var { Lwm2mRestClient } = require('./lwm2m-rest-client');
+var { I2CSession, UartSession, RS485_OBJECT_ID, UART_OBJECT_ID, RS485_RESOURCES, UART_RESOURCES } = require('./sessions');
+var drivers = require('./drivers');
 
 function LWM2Mclient(_data, _logger, _events, _runtime) {
+    var self = this;
     var runtime = _runtime;
-    var data = JSON.parse(JSON.stringify(_data));   // Current Device data { id, name, tags, enabled, ... }
+    var data = JSON.parse(JSON.stringify(_data));
     var logger = _logger;
     var working = false;
     var connected = false;
     var events = _events;
     var lastStatus = '';
-    var varsValue = {};                 // Tag values: { id: { id, value, type, ... } }
-    var tagsMap = {};                   // Map of tag address -> [tag] for polling lookups
+    var varsValue = {};           // { tagId: { id, value, type, daq, changed, timestamp } }
+    var tagsMap = {};             // { address: [tag, …] }
     var overloading = 0;
     var lastTimestampValue;
     var lastTimestampRequest;
 
-    var baseUrl = '';                   // e.g. http://192.168.10.177:8080
-    var endpoint = '';                  // LwM2M client endpoint name
-    var sseSource = null;              // EventSource for SSE observation notifications
-    var sseReconnectTimer = null;
+    // Connection & session state
+    var restClient = null;        // Lwm2mRestClient
+    var session = null;           // I2CSession or UartSession
+    var sessionOpened = false;
+    var driverName = 'raw';       // selected sensor driver
+    var interfaceType = 'i2c';    // i2c | rs485 | uart
+    var sseSource = null;
+
+    // =========================================================================
+    //  FUXA device interface
+    // =========================================================================
 
     /**
-     * Connect to the wakaama REST API server.
-     * Validates connectivity by hitting GET /api/clients and checking
-     * the configured endpoint is registered.
+     * Connect: create REST client, open the session on the edge device.
      */
     this.connect = function () {
-        return new Promise(function (resolve, reject) {
-            if (!_checkConnection()) {
-                logger.error(`'${data.name}' missing connection data (address / endpoint)!`);
+        return new Promise(async function (resolve, reject) {
+            if (!_parseProperty()) {
+                logger.error(`'${data.name}' missing connection data!`);
                 connected = false;
                 _emitStatus('connect-failed');
                 _clearVarsValue();
                 return reject('Missing connection data');
             }
-            if (!_checkWorking(true)) {
-                return reject('Device busy');
-            }
-            logger.info(`'${data.name}' try to connect ${baseUrl} endpoint=${endpoint}`, true);
+            if (!_checkWorking(true)) return reject('Device busy');
+            logger.info(`'${data.name}' connecting to ${restClient.baseUrl} ep=${data.property.endpoint} iface=${interfaceType} driver=${driverName}`, true);
             _clearVarsValue();
 
-            // Verify the wakaama server is reachable and the endpoint is registered
-            axios.get(`${baseUrl}/api/clients`, { timeout: 5000 })
-                .then(function (res) {
-                    var clients = res.data || [];
-                    var found = clients.find(function (c) {
-                        return c.endpoint === endpoint || c.name === endpoint;
-                    });
-                    if (found) {
-                        logger.info(`'${data.name}' connected, endpoint '${endpoint}' found`);
-                    } else {
-                        logger.warn(`'${data.name}' connected to server but endpoint '${endpoint}' not yet registered`);
-                    }
-                    connected = true;
-                    lastTimestampRequest = Date.now();
-                    _emitStatus('connect-ok');
-                    _connectSSE();
-                    _checkWorking(false);
-                    resolve();
-                })
-                .catch(function (err) {
-                    logger.error(`'${data.name}' connect error: ${err}`);
-                    connected = false;
-                    _emitStatus('connect-error');
-                    _clearVarsValue();
-                    _checkWorking(false);
-                    reject(err);
-                });
+            try {
+                // 1. Verify the wakaama server is reachable
+                var clients = await restClient.listClients();
+                var ep = data.property.endpoint;
+                var found = clients.indexOf(ep) >= 0;
+                if (found) {
+                    logger.info(`'${data.name}' endpoint '${ep}' registered`);
+                } else {
+                    logger.warn(`'${data.name}' endpoint '${ep}' NOT registered yet (${clients.length} clients)`);
+                }
+
+                // 2. Create and open the session
+                session = _createSession();
+                await _openSession();
+                sessionOpened = true;
+
+                connected = true;
+                lastTimestampRequest = Date.now();
+                _emitStatus('connect-ok');
+                _connectSSE();
+                _checkWorking(false);
+                resolve();
+            } catch (err) {
+                logger.error(`'${data.name}' connect error: ${err}`);
+                connected = false;
+                _emitStatus('connect-error');
+                _clearVarsValue();
+                _checkWorking(false);
+                reject(err);
+            }
         });
     };
 
     /**
-     * Disconnect from the wakaama REST API.
+     * Disconnect: close session, tear down SSE.
      */
     this.disconnect = function () {
-        return new Promise(function (resolve, reject) {
+        return new Promise(async function (resolve) {
             _checkWorking(false);
             _disconnectSSE();
-            logger.info(`'${data.name}' disconnected!`, true);
+            if (session && sessionOpened) {
+                try { await session.close(); } catch (_) { /* ignore */ }
+                sessionOpened = false;
+            }
+            logger.info(`'${data.name}' disconnected`, true);
             connected = false;
             _emitStatus('connect-off');
             _clearVarsValue();
@@ -102,14 +155,10 @@ function LWM2Mclient(_data, _logger, _events, _runtime) {
     };
 
     /**
-     * Poll all configured tags by reading their resources via REST API.
-     * Each tag address is "/{objectId}/{instanceId}/{resourceId}".
+     * Poll: run the selected sensor driver and update tag values.
      */
     this.polling = async function () {
-        if (!_checkWorking(true)) {
-            _emitStatus('connect-busy');
-            return;
-        }
+        if (!_checkWorking(true)) { _emitStatus('connect-busy'); return; }
         var dt = Date.now();
         if (lastTimestampRequest && (lastTimestampRequest + (data.polling * 3)) < dt) {
             _emitStatus('connect-error');
@@ -117,60 +166,12 @@ function LWM2Mclient(_data, _logger, _events, _runtime) {
             return;
         }
         try {
-            var changed = {};
-            var addresses = Object.keys(tagsMap);
-            // Read all tag addresses in parallel (batched)
-            var promises = addresses.map(function (addr) {
-                return _readResource(addr).then(function (value) {
-                    return { addr: addr, value: value };
-                }).catch(function (err) {
-                    logger.warn(`'${data.name}' read ${addr} error: ${err}`);
-                    return { addr: addr, value: null };
-                });
-            });
-
-            var results = await Promise.all(promises);
+            var readings = await _readDriver();
             lastTimestampRequest = Date.now();
-            var timestamp = Date.now();
-
-            for (var i = 0; i < results.length; i++) {
-                var result = results[i];
-                var tags = tagsMap[result.addr];
-                if (!tags) continue;
-                for (var j = 0; j < tags.length; j++) {
-                    var tag = tags[j];
-                    var id = tag.id;
-                    var newValue = result.value;
-                    var oldValue = varsValue[id] ? varsValue[id].value : null;
-                    var wasChanged = oldValue !== newValue;
-                    if (!utils.isNullOrUndefined(newValue)) {
-                        newValue = await deviceUtils.tagValueCompose(newValue, oldValue, tag, runtime);
-                    }
-                    var entry = {
-                        id: id,
-                        value: newValue,
-                        type: tag.type,
-                        daq: tag.daq,
-                        changed: wasChanged,
-                        timestamp: timestamp,
-                        tagref: tag
-                    };
-                    if (this.addDaq && deviceUtils.tagDaqToSave(entry, timestamp)) {
-                        changed[id] = entry;
-                    }
-                    entry.changed = false;
-                    varsValue[id] = entry;
-                }
+            if (readings) {
+                await _applyReadings(readings);
             }
-
-            lastTimestampValue = Date.now();
-            _emitValues(varsValue);
-            if (this.addDaq && !utils.isEmptyObject(changed)) {
-                this.addDaq(changed, data.name, data.id);
-            }
-            if (lastStatus !== 'connect-ok') {
-                _emitStatus('connect-ok');
-            }
+            if (lastStatus !== 'connect-ok') _emitStatus('connect-ok');
             _checkWorking(false);
         } catch (err) {
             logger.error(`'${data.name}' polling error: ${err}`);
@@ -178,22 +179,12 @@ function LWM2Mclient(_data, _logger, _events, _runtime) {
         }
     };
 
-    /**
-     * Return connection status.
-     */
-    this.isConnected = function () {
-        return connected;
-    };
+    this.isConnected = function () { return connected; };
+
+    this.lastReadTimestamp = function () { return lastTimestampValue; };
 
     /**
-     * Return the last read timestamp.
-     */
-    this.lastReadTimestamp = function () {
-        return lastTimestampValue;
-    };
-
-    /**
-     * Load tags configuration.
+     * Load tag configuration.
      */
     this.load = function (_data) {
         varsValue = {};
@@ -204,42 +195,31 @@ function LWM2Mclient(_data, _logger, _events, _runtime) {
             for (var id in data.tags) {
                 var tag = data.tags[id];
                 var address = tag.address || tag.id;
-                if (!tagsMap[address]) {
-                    tagsMap[address] = [tag];
-                } else {
-                    tagsMap[address].push(tag);
-                }
+                if (!tagsMap[address]) tagsMap[address] = [tag];
+                else tagsMap[address].push(tag);
             }
-            _checkConnection();
-            logger.info(`'${data.name}' data loaded (${count})`, true);
+            _parseProperty();
+            logger.info(`'${data.name}' data loaded (${count} tags)`, true);
         } catch (err) {
             logger.error(`'${data.name}' load error: ${err}`);
         }
     };
 
-    /**
-     * Return single tag value { id, value, ts }.
-     */
     this.getValue = function (id) {
-        if (varsValue[id]) {
-            return { id: id, value: varsValue[id].value, ts: lastTimestampValue };
-        }
+        if (varsValue[id]) return { id: id, value: varsValue[id].value, ts: lastTimestampValue };
         return null;
     };
 
-    /**
-     * Return all tag values.
-     */
-    this.getValues = function () {
-        return varsValue;
-    };
+    this.getValues = function () { return varsValue; };
 
     /**
-     * Write a value to an LwM2M resource via PUT.
+     * Write a value to a device resource.
+     * For "raw" driver: tag address = LwM2M path  → REST PUT.
+     * For sensor drivers: typically read-only.
      */
     this.setValue = async function (tagId, value) {
         if (!data.tags[tagId]) {
-            logger.error(`'${data.name}' setValue: tag ${tagId} not found`);
+            logger.error(`'${data.name}' setValue: unknown tag ${tagId}`);
             return false;
         }
         var tag = data.tags[tagId];
@@ -247,390 +227,370 @@ function LWM2Mclient(_data, _logger, _events, _runtime) {
         try {
             value = _parseValue(tag.type, value);
             value = await deviceUtils.tagRawCalculator(value, tag, runtime);
-            await _writeResource(address, value, tag.type);
+            if (driverName === 'raw') {
+                var parts = address.replace(/^\//, '').split('/');
+                if (parts.length >= 3) {
+                    await restClient.writeResource(data.property.endpoint,
+                        parseInt(parts[0]), parseInt(parts[1]), parseInt(parts[2]),
+                        value, false);
+                }
+            }
             logger.info(`'${data.name}' setValue '${tag.name}' = ${value}`, true, true);
             return true;
         } catch (err) {
-            logger.error(`'${data.name}' setValue '${tag.name}' error: ${err}`);
+            logger.error(`'${data.name}' setValue error: ${err}`);
             return false;
         }
     };
 
-    /**
-     * Return connection status string.
-     */
-    this.getStatus = function () {
-        return lastStatus;
-    };
+    this.getStatus = function () { return lastStatus; };
 
-    /**
-     * Return tag property.
-     */
     this.getTagProperty = function (id) {
-        if (data.tags[id]) {
-            return { id: id, name: data.tags[id].name, type: data.tags[id].type, format: data.tags[id].format };
-        }
+        if (data.tags[id]) return { id: id, name: data.tags[id].name, type: data.tags[id].type, format: data.tags[id].format };
         return null;
     };
 
-    /**
-     * Return all tags' properties (for device browser / tags result).
-     */
     this.getTagsProperty = function () {
         return new Promise(function (resolve, reject) {
-            try {
-                resolve({ tags: Object.values(tagsMap) });
-            } catch (err) {
-                reject(err);
-            }
+            try { resolve({ tags: Object.values(tagsMap) }); } catch (err) { reject(err); }
         });
     };
 
     /**
-     * Browse the LwM2M client's object tree.
-     * Returns the objects/instances/resources as a tree for the FUXA device browser.
+     * Browse: return suggested tag addresses for the selected driver.
      */
     this.browse = function (node, callback) {
         return new Promise(function (resolve, reject) {
-            if (!connected) {
-                return reject('Not connected');
-            }
-            // Root level: list objects from the client registration
-            var url = `${baseUrl}/api/clients/${endpoint}`;
-            axios.get(url, { timeout: 10000 })
-                .then(function (res) {
-                    var clientData = res.data;
-                    var result = [];
-                    if (clientData && clientData.objectLinks) {
-                        // Parse object links like </1/0>,</3/0>,</3303/0>
-                        var links = clientData.objectLinks;
-                        if (typeof links === 'string') {
-                            links = links.split(',').map(function (l) {
-                                return l.trim().replace(/[<>]/g, '');
-                            });
-                        }
-                        // Build unique object/instance tree
+            if (!connected) return reject('Not connected');
+            var result = [];
+            if (driverName === 'ens210') {
+                result = [
+                    { id: 'temperature_c', name: 'Temperature (°C)', type: 'number' },
+                    { id: 'humidity_rh', name: 'Humidity (%RH)', type: 'number' }
+                ];
+            } else if (driverName === 'sht3x') {
+                result = [
+                    { id: 'temperature_c', name: 'Temperature (°C)', type: 'number' },
+                    { id: 'humidity_rh', name: 'Humidity (%RH)', type: 'number' }
+                ];
+            } else if (driverName === 'flow_meter') {
+                result = [
+                    { id: 'flow_rate', name: 'Flow Rate', type: 'number' },
+                    { id: 'total_volume', name: 'Total Volume', type: 'number' }
+                ];
+            } else {
+                // raw: browse the client's object tree
+                var url = restClient.baseUrl + '/api/clients/' + data.property.endpoint;
+                axios.get(url, { timeout: 10000 }).then(function (res) {
+                    var cd = res.data;
+                    if (cd && cd.objectLinks) {
+                        var links = (typeof cd.objectLinks === 'string')
+                            ? cd.objectLinks.split(',').map(function (l) { return l.trim().replace(/[<>]/g, ''); })
+                            : cd.objectLinks;
                         var seen = {};
                         links.forEach(function (link) {
                             var parts = link.replace(/^\//, '').split('/');
                             var id = '/' + parts.join('/');
                             if (!seen[id]) {
                                 seen[id] = true;
-                                result.push({
-                                    id: id,
-                                    name: link,
-                                    type: parts.length >= 3 ? 'resource' : (parts.length === 2 ? 'instance' : 'object'),
-                                    children: parts.length < 3
-                                });
+                                result.push({ id: id, name: link, type: 'number' });
                             }
                         });
                     }
                     resolve(result);
-                })
-                .catch(function (err) {
-                    reject(err);
-                });
+                }).catch(reject);
+                return;
+            }
+            resolve(result);
         });
     };
 
-    /**
-     * Bind DAQ store function.
-     */
-    this.bindAddDaq = function (fnc) {
-        this.addDaq = fnc;
-    };
+    this.bindAddDaq = function (fnc) { self.addDaq = fnc; };
     this.addDaq = null;
 
-    /**
-     * Get Tag DAQ settings.
-     */
     this.getTagDaqSettings = function (tagId) {
         return data.tags[tagId] ? data.tags[tagId].daq : null;
     };
 
-    /**
-     * Set Tag DAQ settings.
-     */
     this.setTagDaqSettings = function (tagId, settings) {
-        if (data.tags[tagId]) {
-            utils.mergeObjectsValues(data.tags[tagId].daq, settings);
-        }
+        if (data.tags[tagId]) utils.mergeObjectsValues(data.tags[tagId].daq, settings);
     };
 
     // =========================================================================
-    //  Internal helpers
+    //  Internal: property parsing
+    // =========================================================================
+
+    function _parseProperty() {
+        if (!data.property) return false;
+        var p = data.property;
+        if (!p.address || !p.endpoint) return false;
+
+        var baseUrl = p.address.replace(/\/+$/, '');
+        restClient = new Lwm2mRestClient({ baseUrl: baseUrl, timeout: (p.timeout || 10) * 1000 });
+
+        interfaceType = (p.interface || p.iface || 'i2c').toLowerCase();
+        driverName = (p.driver || 'raw').toLowerCase();
+        return true;
+    }
+
+    // =========================================================================
+    //  Internal: session creation & opening
+    // =========================================================================
+
+    function _createSession() {
+        var ep = data.property.endpoint;
+        var inst = parseInt(data.property.instance) || 0;
+        if (interfaceType === 'i2c') {
+            return new I2CSession(restClient, ep, inst, logger);
+        } else if (interfaceType === 'rs485') {
+            return new UartSession(restClient, ep, inst, {
+                objectId: RS485_OBJECT_ID,
+                resources: RS485_RESOURCES,
+                logger: logger
+            });
+        } else if (interfaceType === 'uart') {
+            return new UartSession(restClient, ep, inst, {
+                objectId: UART_OBJECT_ID,
+                resources: UART_RESOURCES,
+                logger: logger
+            });
+        }
+        // fallback
+        return new I2CSession(restClient, ep, inst, logger);
+    }
+
+    async function _openSession() {
+        var p = data.property;
+        if (interfaceType === 'i2c') {
+            var addr = parseInt(p.i2cAddress || p.i2c_address) || 0x43;
+            await session.open(addr);
+        } else {
+            // rs485 or uart
+            await session.open({
+                baudrate: parseInt(p.baudrate) || 9600,
+                txPin: p.txPin !== undefined ? parseInt(p.txPin) : undefined,
+                rxPin: p.rxPin !== undefined ? parseInt(p.rxPin) : undefined,
+                rxSize: parseInt(p.rxSize) || 1024,
+                modbusUnitId: parseInt(p.modbusUnitId) || 1,
+                mode: parseInt(p.mode) || 0
+            });
+        }
+    }
+
+    // =========================================================================
+    //  Internal: driver execution
     // =========================================================================
 
     /**
-     * Check/parse device property for baseUrl and endpoint.
+     * Run the selected sensor driver, return { key: value, … }.
      */
-    function _checkConnection() {
-        if (data.property) {
-            baseUrl = (data.property.address || '').replace(/\/+$/, '');
-            endpoint = data.property.endpoint || data.property.options || '';
+    async function _readDriver() {
+        var p = data.property;
+        switch (driverName) {
+            case 'ens210':
+                return await drivers.readENS210(session, parseInt(p.delayMs) || 150);
+
+            case 'sht3x':
+                return await drivers.readSHT3x(session, p.repeatability || 'high', parseInt(p.delayMs));
+
+            case 'flow_meter':
+                return await drivers.readFlowMeter(session, {
+                    unitId: parseInt(p.modbusUnitId) || 1,
+                    registerAddress: parseInt(p.registerAddress) || 0,
+                    registerCount: parseInt(p.registerCount) || 4,
+                    flowScale: parseFloat(p.flowScale) || 100000.0,
+                    volumeScale: parseFloat(p.volumeScale) || 10000.0,
+                    timeoutMs: parseInt(p.timeoutMs) || 1000
+                });
+
+            case 'raw':
+            default:
+                return await _readRaw();
         }
-        return baseUrl && endpoint;
     }
 
     /**
-     * Read a single LwM2M resource value from the REST API.
-     * @param {string} path - e.g. "/3303/0/5700"
-     * @returns {Promise<any>} resolved value (number, string, boolean, etc.)
+     * "raw" driver – read each tag address as a direct LwM2M resource path.
      */
-    function _readResource(path) {
-        var parts = path.replace(/^\//, '').split('/');
-        if (parts.length < 3) {
-            return Promise.reject('Invalid resource path: ' + path);
-        }
-        var url = `${baseUrl}/api/clients/${endpoint}/${parts[0]}/${parts[1]}/${parts[2]}`;
-        return axios.get(url, { timeout: 10000 })
-            .then(function (res) {
-                lastTimestampRequest = Date.now();
-                return _extractValue(res.data);
-            });
-    }
-
-    /**
-     * Write a value to an LwM2M resource.
-     * Uses the same JSON body format as the wakaama REST API:
-     *   { "id": <resourceId>, "kind": "singleResource", "value": <val>, "type": "<type>" }
-     */
-    function _writeResource(path, value, type) {
-        var parts = path.replace(/^\//, '').split('/');
-        if (parts.length < 3) {
-            return Promise.reject('Invalid resource path: ' + path);
-        }
-        var resourceId = parseInt(parts[2]);
-        var lwm2mType = _toLwm2mType(type);
-        var url = `${baseUrl}/api/clients/${endpoint}/${parts[0]}/${parts[1]}/${parts[2]}`;
-        var body = {
-            id: resourceId,
-            kind: 'singleResource',
-            value: value,
-            type: lwm2mType
-        };
-        return axios.put(url, body, {
-            timeout: 10000,
-            headers: { 'Content-Type': 'application/json' }
-        }).then(function (res) {
-            lastTimestampRequest = Date.now();
-            return res.data;
+    async function _readRaw() {
+        var result = {};
+        var addresses = Object.keys(tagsMap);
+        var promises = addresses.map(function (addr) {
+            var parts = addr.replace(/^\//, '').split('/');
+            if (parts.length < 3) return Promise.resolve({ addr: addr, value: null });
+            return restClient.readResource(data.property.endpoint, parseInt(parts[0]), parseInt(parts[1]), parseInt(parts[2]))
+                .then(function (val) { return { addr: addr, value: _extractSimpleValue(val) }; })
+                .catch(function () { return { addr: addr, value: null }; });
         });
+        var results = await Promise.all(promises);
+        results.forEach(function (r) { result[r.addr] = r.value; });
+        return result;
     }
 
     /**
-     * Extract a usable value from the wakaama REST API response.
-     * The response may be SenML JSON, a Leshan-like node, or raw JSON.
+     * Extract a scalar value from varied API response formats.
      */
-    function _extractValue(payload) {
+    function _extractSimpleValue(payload) {
         if (payload === null || payload === undefined) return null;
-
-        // Leshan-like node: { kind: "singleResource", value: ... }
-        if (typeof payload === 'object' && !Array.isArray(payload)) {
-            if ('value' in payload) return payload.value;
-            if ('content' in payload) {
-                var content = payload.content;
-                if (typeof content === 'object' && 'value' in content) return content.value;
-                return content;
-            }
-        }
-        // SenML array: [{ "bn": "/3303/0/5700", "v": 23.5 }]
+        if (typeof payload !== 'object') return payload;
+        if (Buffer.isBuffer(payload)) return payload.toString();
         if (Array.isArray(payload) && payload.length > 0) {
             var item = payload[0];
             if ('v' in item) return item.v;
             if ('vb' in item) return item.vb;
             if ('vs' in item) return item.vs;
-            if ('vd' in item) return item.vd;
         }
-        // Primitive
-        if (typeof payload !== 'object') return payload;
+        if ('value' in payload) return payload.value;
+        if ('content' in payload) return payload.content;
         return null;
     }
 
-    /**
-     * Map FUXA tag type to LwM2M type strings used in the REST API.
-     */
-    function _toLwm2mType(type) {
-        switch (type) {
-            case 'number': return 'float';
-            case 'boolean': return 'boolean';
-            case 'string': return 'string';
-            default: return 'string';
+    // =========================================================================
+    //  Internal: apply readings to tags
+    // =========================================================================
+
+    async function _applyReadings(readings) {
+        var timestamp = Date.now();
+        var changed = {};
+        for (var key in readings) {
+            var tags = tagsMap[key];
+            if (!tags) continue;
+            var newValue = readings[key];
+            for (var i = 0; i < tags.length; i++) {
+                var tag = tags[i];
+                var id = tag.id;
+                var oldValue = varsValue[id] ? varsValue[id].value : null;
+                var wasChanged = oldValue !== newValue;
+                if (!utils.isNullOrUndefined(newValue)) {
+                    newValue = await deviceUtils.tagValueCompose(newValue, oldValue, tag, runtime);
+                }
+                var entry = {
+                    id: id,
+                    value: newValue,
+                    type: tag.type,
+                    daq: tag.daq,
+                    changed: wasChanged,
+                    timestamp: timestamp,
+                    tagref: tag
+                };
+                if (self.addDaq && deviceUtils.tagDaqToSave(entry, timestamp)) {
+                    changed[id] = entry;
+                }
+                entry.changed = false;
+                varsValue[id] = entry;
+            }
+        }
+        lastTimestampValue = timestamp;
+        _emitValues(varsValue);
+        if (self.addDaq && !utils.isEmptyObject(changed)) {
+            self.addDaq(changed, data.name, data.id);
         }
     }
 
-    /**
-     * Connect to the wakaama SSE event stream at GET /api/event.
-     * Receives REGISTRATION, NOTIFICATION, UPDATED, DEREGISTRATION events.
-     */
+    // =========================================================================
+    //  Internal: SSE for real-time notifications
+    // =========================================================================
+
     function _connectSSE() {
         _disconnectSSE();
-        var sseUrl = `${baseUrl}/api/event`;
         try {
+            var EventSource = require('eventsource');
+            var sseUrl = restClient.baseUrl + '/api/event';
             sseSource = new EventSource(sseUrl);
             sseSource.addEventListener('NOTIFICATION', function (e) {
-                try {
-                    _handleNotification(JSON.parse(e.data));
-                } catch (err) {
-                    logger.warn(`'${data.name}' SSE NOTIFICATION parse error: ${err}`);
-                }
+                try { _handleNotification(JSON.parse(e.data)); } catch (_) { }
             });
             sseSource.addEventListener('REGISTRATION', function (e) {
-                logger.info(`'${data.name}' SSE: client registered – ${e.data}`, true);
+                logger.info(`'${data.name}' SSE: registration – ${e.data}`, true);
             });
             sseSource.addEventListener('DEREGISTRATION', function (e) {
-                logger.warn(`'${data.name}' SSE: client deregistered – ${e.data}`, true);
+                logger.warn(`'${data.name}' SSE: deregistration – ${e.data}`, true);
             });
-            sseSource.addEventListener('UPDATED', function (e) {
-                logger.info(`'${data.name}' SSE: client updated – ${e.data}`, true);
-            });
-            sseSource.onerror = function (err) {
-                logger.warn(`'${data.name}' SSE connection error, will reconnect`, true);
+            sseSource.onerror = function () {
+                logger.warn(`'${data.name}' SSE connection error, will auto-reconnect`, true);
             };
             logger.info(`'${data.name}' SSE connected to ${sseUrl}`, true);
-        } catch (err) {
-            logger.warn(`'${data.name}' SSE connect failed: ${err}`);
+        } catch (_) {
+            logger.warn(`'${data.name}' SSE not available (install "eventsource" package)`);
         }
     }
 
-    /**
-     * Close the SSE connection.
-     */
     function _disconnectSSE() {
-        if (sseReconnectTimer) {
-            clearTimeout(sseReconnectTimer);
-            sseReconnectTimer = null;
-        }
-        if (sseSource) {
-            sseSource.close();
-            sseSource = null;
-        }
+        if (sseSource) { sseSource.close(); sseSource = null; }
     }
 
-    /**
-     * Handle an observation NOTIFICATION from SSE.
-     * Expected format:
-     *   { "ep": "B43A45A45A08", "kind": "single", "res": "/3303/0/5700",
-     *     "val": { "kind": "singleResource", "id": 5700, "type": "FLOAT", "value": 23.5 } }
-     */
     function _handleNotification(notification) {
-        if (!notification || !notification.ep || notification.ep !== endpoint) return;
+        if (!notification || notification.ep !== data.property.endpoint) return;
         var path = notification.res;
         if (!path) return;
         var value = null;
         if (notification.val) {
             value = notification.val.value;
-            if (value === undefined && notification.val.content) {
-                value = notification.val.content;
-            }
+            if (value === undefined) value = notification.val.content;
         }
         if (value === undefined || value === null) return;
-
-        // Update matching tags
         var tags = tagsMap[path];
         if (!tags) return;
         var timestamp = Date.now();
         for (var i = 0; i < tags.length; i++) {
             var tag = tags[i];
-            var id = tag.id;
-            var oldValue = varsValue[id] ? varsValue[id].value : null;
-            var entry = {
-                id: id,
-                value: value,
-                type: tag.type,
-                daq: tag.daq,
-                changed: oldValue !== value,
-                timestamp: timestamp,
-                tagref: tag
+            varsValue[tag.id] = {
+                id: tag.id, value: value, type: tag.type,
+                daq: tag.daq, changed: true, timestamp: timestamp
             };
-            varsValue[id] = entry;
         }
         lastTimestampValue = timestamp;
         lastTimestampRequest = timestamp;
         _emitValues(varsValue);
     }
 
-    /**
-     * Clear all tag values (set to null) and emit.
-     */
+    // =========================================================================
+    //  Internal: helpers
+    // =========================================================================
+
     function _clearVarsValue() {
-        for (var id in varsValue) {
-            varsValue[id].value = null;
-        }
+        for (var id in varsValue) varsValue[id].value = null;
         _emitValues(varsValue);
     }
 
-    /**
-     * Emit device connection status.
-     */
     function _emitStatus(status) {
         lastStatus = status;
         events.emit('device-status:changed', { id: data.id, status: status });
     }
 
-    /**
-     * Emit tag values.
-     */
     function _emitValues(values) {
         events.emit('device-value:changed', { id: data.id, values: values });
     }
 
-    /**
-     * Guard against overlapping async operations.
-     */
     function _checkWorking(check) {
         if (check && working) {
             overloading++;
             logger.warn(`'${data.name}' working overload! ${overloading}`);
-            if (overloading >= 3) {
-                connected = false;
-            } else {
-                return false;
-            }
+            if (overloading >= 3) connected = false;
+            else return false;
         }
         working = check;
         overloading = 0;
         return true;
     }
 
-    /**
-     * Parse a raw value to the expected JS type.
-     */
     function _parseValue(type, value) {
-        if (type === 'number') {
-            return parseFloat(value);
-        } else if (type === 'boolean') {
-            if (typeof value === 'string') {
-                return value.toLowerCase() === 'true' || value === '1';
-            }
+        if (type === 'number') return parseFloat(value);
+        if (type === 'boolean') {
+            if (typeof value === 'string') return value.toLowerCase() === 'true' || value === '1';
             return Boolean(value);
-        } else if (type === 'string') {
-            return String(value);
-        } else {
-            var val = parseFloat(value);
-            if (Number.isNaN(val)) {
-                val = Number(value);
-                if (Number.isNaN(val)) {
-                    val = value;
-                }
-            } else {
-                val = parseFloat(val.toFixed(5));
-            }
-            return val;
         }
+        if (type === 'string') return String(value);
+        var val = parseFloat(value);
+        if (Number.isNaN(val)) { val = Number(value); if (Number.isNaN(val)) val = value; }
+        else val = parseFloat(val.toFixed(5));
+        return val;
     }
 }
 
 module.exports = {
-    init: function (settings) {
-    },
+    init: function (settings) { },
     create: function (data, logger, events, runtime) {
-        try {
-            // eventsource is needed for SSE – graceful fallback if missing
-            require('eventsource');
-        } catch (e) {
-            logger.warn('LwM2M driver: "eventsource" npm package not installed – SSE events will not work');
-        }
         return new LWM2Mclient(data, logger, events, runtime);
     }
 };
