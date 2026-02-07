@@ -592,6 +592,55 @@
                         </div>
                     </div>
                 </div>
+                <div *ngSwitchCase="deviceType.LWM2M">
+                    <div class="my-form-field block mb10">
+                        <span>Wakaama REST API URL</span>
+                        <input [(ngModel)]="data.device.property.address" placeholder="http://192.168.10.177:8080" style="width: 350px" type="text" (click)="onAddressChanged()">
+                    </div>
+                    <div class="my-form-field block mb10">
+                        <span>LwM2M Endpoint</span>
+                        <input [(ngModel)]="data.device.property.endpoint" placeholder="B43A45A45A08" style="width: 350px" type="text">
+                    </div>
+                    <div class="my-form-field inbk mb10" style="padding-right: 15px;">
+                        <span>Interface</span>
+                        <mat-select [(value)]="data.device.property.interface" style="width: 100px">
+                            <mat-option value="i2c">I2C</mat-option>
+                            <mat-option value="rs485">RS485</mat-option>
+                            <mat-option value="uart">UART</mat-option>
+                        </mat-select>
+                    </div>
+                    <div class="my-form-field inbk mb10">
+                        <span>Driver</span>
+                        <mat-select [(value)]="data.device.property.driver" style="width: 130px">
+                            <mat-option value="raw">Raw</mat-option>
+                            <mat-option value="ens210">ENS210</mat-option>
+                            <mat-option value="sht3x">SHT3x</mat-option>
+                            <mat-option value="flow_meter">Flow Meter</mat-option>
+                        </mat-select>
+                    </div>
+                    <div class="my-form-field block mb10" *ngIf="data.device.property.interface === 'i2c'">
+                        <span>I2C Address</span>
+                        <input [(ngModel)]="data.device.property.i2cAddress" placeholder="0x43" style="width: 150px" type="text">
+                    </div>
+                    <div *ngIf="data.device.property.interface === 'rs485' || data.device.property.interface === 'uart'">
+                        <div class="my-form-field inbk mb10" style="padding-right: 15px;">
+                            <span>Baudrate</span>
+                            <input numberOnly [(ngModel)]="data.device.property.baudrate" placeholder="9600" style="width: 100px" type="text">
+                        </div>
+                        <div class="my-form-field inbk mb10" style="padding-right: 15px;">
+                            <span>TX Pin</span>
+                            <input numberOnly [(ngModel)]="data.device.property.txPin" placeholder="17" style="width: 80px" type="text">
+                        </div>
+                        <div class="my-form-field inbk mb10">
+                            <span>RX Pin</span>
+                            <input numberOnly [(ngModel)]="data.device.property.rxPin" placeholder="16" style="width: 80px" type="text">
+                        </div>
+                        <div class="my-form-field block mb10" *ngIf="data.device.property.interface === 'rs485'">
+                            <span>Modbus Unit ID</span>
+                            <input numberOnly [(ngModel)]="data.device.property.modbusUnitId" placeholder="1" style="width: 100px" type="text">
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
     </div>

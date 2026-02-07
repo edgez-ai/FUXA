@@ -1,0 +1,13 @@
+node_modules
+client/node_modules
+server/node_modules
+client/dist
+.git
+db
+logs
+images
+appdata
+*.log
+.DS_Store
+screenshot
+wiki

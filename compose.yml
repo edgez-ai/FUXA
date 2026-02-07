@@ -1,6 +1,9 @@
 services:
   fuxa:
-    image: frangoteam/fuxa:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fuxa-local:latest
     restart: unless-stopped
     volumes:
       - './appdata:/usr/src/app/FUXA/server/_appdata'
